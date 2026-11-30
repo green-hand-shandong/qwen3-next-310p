@@ -26,6 +26,25 @@
 | Prefix caching | ✅ 长前缀二次请求提速 ~30% |
 | 服务稳定性 | 0 ERROR 持续运行 |
 
+### W8A8 双实例部署（推荐生产配置）
+
+```bash
+# 1. 下载 W8A8 权重（84.8GB，ModelSlim 量化，vllm-ascend 官方）
+modelscope download --model vllm-ascend/Qwen3-Next-80B-A3B-Instruct-W8A8   --local_dir /data4/models/Qwen3-Next-80B-A3B-Instruct-W8A8
+
+# 2. 容器挂载整个 /data4/models（两个模型都可见）
+#    -v /data4/models:/models:ro
+
+# 3. 双实例启动（错峰：实例1 就绪后 5 分钟再启动实例2，避免 HCCL 通道争抢）
+bash scripts/start_serve_dual.sh
+
+# 4. 前置负载均衡 → 轮询 localhost:8321 / localhost:8322
+```
+
+注意：W8A8 路径无需 gating 补丁（torch softmax+topk fallback 对任意
+expert 数安全，且 graph 模式下 gating 开销已不可见）。GDN 的 4 个
+AscendC 算子仍由镜像内的构建链自动编译。
+
 ### 核心问题与解决
 
 #### 1. MoE gating 算子 64 expert 上限（关键补丁）
@@ -102,7 +121,8 @@ curl http://localhost:8320/v1/chat/completions \
 │   ├── 0002-gdn-causal-mask-vector.patch          # chunk_fwd_o 掩码修复（参考）
 │   └── grouped_topk_router_310p_patched.py        # 补丁后的完整文件（备用）
 ├── scripts/
-│   └── start_serve.sh                           # 服务启动脚本
+│   ├── start_serve_dual.sh                      # W8A8 双实例生产启动脚本（推荐）
+│   └── start_serve.sh                           # BF16 TP8 单实例启动脚本
 └── docs/
     └── findings.md                              # 详细排查记录
 ```
@@ -139,14 +159,15 @@ A complete, working recipe for running **Qwen3-Next-80B-A3B** (hybrid linear att
 | Item | Value |
 |---|---|
 | Model | Qwen3-Next-80B-A3B-Instruct (512-expert MoE, 48 layers, GDN linear attention) |
-| Hardware | Atlas 300I Duo × 4 cards (8 chips, TP8) |
+| Hardware | Atlas 300I Duo × 4 cards (8 dies) |
 | Software | vllm-ascend v0.32.0rc1-310p image |
-| Single-request decode (FULL graph) | **38.7 tok/s** (10.5x over eager 3.7) |
-| 4-way concurrent (FULL_DECODE_ONLY) | **78.8 tok/s** aggregate (8s avg latency) |
-| 10-way concurrent | 74.6 tok/s aggregate (queued rotation) |
-| Multi-turn correctness | ✅ (7→×6=42→×2=84 chained reasoning correct) |
-| Prefix caching | ✅ ~30% faster on repeated long prefixes |
-| Service stability | 0 ERROR under sustained load |
+| Quantization | **W8A8** (ModelSlim, official weights 84.8GB, ~21GB per die at TP4) |
+| Deployment | **TP4×2 dual instances** (4 dies each, FULL_DECODE_ONLY graph) |
+| Single-request decode | **34.9 tok/s per instance** (W8A8 TP4 graph) |
+| 4-way concurrent (single instance) | **89.7 tok/s** |
+| **8-way concurrent (dual instance)** | **192.9 tok/s** (**52x** over eager 3.7) |
+| 64-way concurrent (1K input) | 42.8 tok/s, 0 failures |
+| Context limit | 8192 (16K hits HCCL limit on 310P TP4) |
 
 ### Key Problems & Fixes
 
@@ -206,6 +227,26 @@ docker exec qwen3next-310p bash -c "cd /vllm-workspace/vllm-ascend && git apply 
   && find vllm_ascend -name '__pycache__' -path '*_310p*' | xargs rm -rf"
 
 # 5. Start the service
+## W8A8 Dual-Instance Deployment (Recommended Production Config)
+
+```bash
+# 1. Download W8A8 weights (84.8GB, ModelSlim quantization, official vllm-ascend)
+modelscope download --model vllm-ascend/Qwen3-Next-80B-A3B-Instruct-W8A8   --local_dir /data4/models/Qwen3-Next-80B-A3B-Instruct-W8A8
+
+# 2. Mount the whole /data4/models into the container (both models visible)
+#    -v /data4/models:/models:ro
+
+# 3. Dual-instance launch (staggered: start inst2 5 min after inst1 is ready,
+#    to avoid HCCL channel contention during profile_run)
+bash scripts/start_serve_dual.sh
+
+# 4. Front load balancer → round-robin localhost:8321 / localhost:8322
+```
+
+Note: the W8A8 path needs no gating patch (torch softmax+topk fallback is safe
+for any expert count, and gating overhead is invisible in graph mode). The 4
+GDN AscendC kernels are still auto-compiled by the image build chain.
+
 bash scripts/start_serve.sh   # first start takes ~5 min
 
 # 6. Test (from inside the container)
@@ -224,7 +265,8 @@ curl http://localhost:8320/v1/chat/completions \
 │   ├── 0002-gdn-causal-mask-vector.patch          # chunk_fwd_o mask fix (reference)
 │   └── grouped_topk_router_310p_patched.py        # the patched file in full (fallback)
 ├── scripts/
-│   └── start_serve.sh                           # service launcher
+│   ├── start_serve_dual.sh                      # W8A8 dual-instance production launcher (recommended)
+│   └── start_serve.sh                           # BF16 TP8 single-instance launcher
 └── docs/
     └── findings.md                              # detailed troubleshooting log
 ```

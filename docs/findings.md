@@ -665,3 +665,88 @@ torch 版比原生慢 ~0.16ms/层，48 层合计 +7.8ms/token。
 
 - **生产配置保持无 MTP**（FULL_DECODE_ONLY[1,2,4]，38.7 tok/s，正确性已验证）
 - MTP 作为后续专项：需对比 910B 上同模型的 MTP 行为，排查是 310P 特有还是通用问题
+
+## W8A8 量化 + 双实例部署（2026-11-27~30）
+
+### P1: W8A8 验证 ✅
+
+- **权重**：`vllm-ascend/Qwen3-Next-80B-A3B-Instruct-W8A8`（ModelSlim，84.8GB，20 shards，W8A8_DYNAMIC）
+- **量化格式**：per-tensor W8A8_DYNAMIC（221401 个量化 tensor），`quant_model_description.json` 由 vllm-ascend 自动识别加载
+- **TP4 验证**：devices 8-11，每芯 ~21GB 权重，FP16 激活
+
+| 配置 | 单请求 | 4 并发 |
+|---|---|---|
+| W8A8 TP4 eager | 3.5 tok/s | 13.4 tok/s |
+| **W8A8 TP4 FULL_DECODE_ONLY graph** | **34.9 tok/s** | **89.7 tok/s** |
+
+正确性：MoE 架构介绍输出流畅准确。
+
+### P2: TP4×2 双实例 ✅
+
+| 实例 | 设备 | 端口 | 配置 |
+|---|---|---|---|
+| inst1 | 8,9,10,11 | 8321 | TP4, FULL_DECODE_ONLY[1,2,4] |
+| inst2 | 12,13,14,15 | 8322 | TP4, FULL_DECODE_ONLY[1,2,4] |
+
+### P0: 并发摸高（双实例，8 tok 输出）
+
+| 并发 | 1K输入 | 4K输入 | 8K输入 |
+|---|---|---|---|
+| 2 | 15.0 | 3.0 | 2.5 |
+| 4 | 14.5 | 10.6 | 10.2 |
+| 8 | 30.4 | 20.6 | 12.4 |
+| 16 | 23.6 | 18.5 | 11.8 |
+| 32 | 35.0 | 27.7 | 13.5 |
+| **64** | **42.8** | **26.7** | **13.6** |
+
+- 全部 0 失败（64 并发 × 3 场景），并发无硬上限（max_num_seqs=32/实例 排队轮转）
+- 单请求 decode：1K 7.8 tok/s / 4K 3.8 / 8K 2.6（prefill 主导）
+
+### 16K 上下文的发现 ❌
+
+`max_model_len=18432` 在 310P TP4 上无法启动：profile_run 阶段 HCCL ALLREDUCE
+dispatch timeout 死锁（348 次）。activation 大小超过 310P TP4 HCCL 通道限制。
+**8192 是当前已验证上限**。
+
+### ngram 投机解码 ❌
+
+尝试 `--speculative-config '{"method":"ngram"}'`：
+1. 触发 vllm-ascend spec-decode 310P 崩溃（`get_vectorcore_num` 前未 init triton
+   设备属性）——已修 5 个文件 + triton_utils 兜底（310P 无 triton-ascend 时用
+   torch_npu 属性：aicore=8, vectorcore=7）
+2. 修复后又触发 `Cudagraph runtime mode mismatch in dummy_run`（spec-decode ×
+   cudagraph 不兼容）
+3. eager + ngram 实测 3.4 tok/s（与 eager 基线持平，无收益——CPU 调度主导）
+
+**结论：spec-decode 在 310P 上需等上游修复 cudagraph 兼容，暂不可用。**
+
+### GDN gating 向量化 topk（最终版）✅
+
+- **布局探针确认**：310P Sort dst 布局与 910B 相反——`sortedScore[0..E)` 是
+  **index 降序**、`[E..2E)` 是 score。910B 是 value 前半、index 后半。
+- 修复 3 个叠加 UB bug 后死锁解除：maskU8/maxDup 重叠、xInQueue_ 尺寸减半、
+  AllocTensor/FreeTensor 不平衡
+- **kernel 级 3.0-3.5x**（55μs vs 185μs，含 launch），rows 1-256 全通过
+- **graph A/B：32.0 vs 32.4 tok/s 无差异** —— findings 此前"+30% TPOT"预估被
+  推翻（10.6ms/token 是 eager micro-bench 含 launch 开销；graph 里纯 device
+  时间只剩 2-3ms，与 Sort 版相当）
+- **保留向量化版**：代码更干净、无死锁风险
+
+### 教训（优化方法论）
+
+1. **单算子优化必须先在目标执行模式下 A/B**——eager micro-bench 的收益在
+   graph 里可能是幻觉（launch 开销被重复计算）
+2. **graph 模式 32 tok/s 的剩余瓶颈是结构性的**：每 token 调度器同步 14.7ms
+   (57%) + TP8 allReduce 13ms + launch 7.2ms，算子级优化不可见
+3. **W8A8 + 双实例是唯一同时改善带宽与并发的路径**（实测 2.4x）
+
+### 最终生产配置与性能总表
+
+| 配置 | 单请求 | 4并发 | 8并发 | 64并发(1K) |
+|---|---|---|---|---|
+| BF16 TP8 eager（起点） | 3.7 | ~13 | ~13 | — |
+| BF16 TP8 FULL graph | 38.2 | 78.8 | 74.6 | — |
+| **W8A8 TP4 graph** | 34.9 | 89.7 | — | — |
+| **W8A8 TP4×2 双实例 graph** | 68.7(2路) | — | **192.9** | 42.8(1K) |
+
+**综合提升：起点 3.7 tok/s → 双实例 192.9 tok/s（8 并发聚合），52 倍。**
